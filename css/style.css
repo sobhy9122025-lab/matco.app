@@ -518,3 +518,16 @@ tr.row-flash td { background: var(--ok-soft) !important; transition: background 
 .link-btn:hover { text-decoration: underline; }
 .act-more { display: flex; justify-content: center; margin-top: 10px; }
 @media (max-width: 980px) { .act-grid tr.day-sep td::before { content: none; } .act-grid tr.day-sep td { justify-content: flex-start; } }
+
+/* ---------- الغياب في تبويب الدخول والخروج ---------- */
+.kgroups:has(.kgroup.absent) { grid-template-columns: 2fr 2fr 1fr; }
+.kgroup.absent { border: 2px solid var(--bad); background: var(--bad-soft); }
+.kgroup.absent .kgroup-title { color: var(--bad); }
+.kgroup-row.one { grid-template-columns: 1fr; }
+.kgroup.absent .kstat { background: var(--card); }
+.kgroup.absent .kstat .v { font-size: 26px; color: var(--bad); }
+.absent-badge { display: inline-block; min-width: 26px; padding: 1px 8px; border-radius: 8px; background: var(--bad); color: #fff; font-weight: 800; text-align: center; }
+.mv-grid tr.absent-row td { background: var(--bad-soft) !important; }
+.mv-grid tr.absent-row td:first-child { box-shadow: inset -3px 0 0 var(--bad); }
+.mv-grid tr.leave-row td { background: var(--ok-soft) !important; }
+@media (max-width: 980px) { .kgroups:has(.kgroup.absent) { grid-template-columns: 1fr; } }

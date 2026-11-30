@@ -97,9 +97,18 @@
     return d;
   }
 
-  function compute(rows) {
+  // أيام العمل: غير الجمعة والسبت والإجازات الرسمية
+  const addDays = (iso, n) => { const d = utc(iso); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+  const isWorkday = (iso) => dow(iso) !== 5 && dow(iso) !== 6 && !holidayOf(iso);
+  const APPROVED = ["approved", "approve", "معتمد", "معتمدة", "اعتماد", "تمت الموافقة", "active", "نشط", ""];
+
+  // ctx: الإجازات والتسجيلات من البرنامج (حتى لا يُحسب يوم الإجازة المعتمدة غيابًا)
+  function compute(rows, ctx = { leaves: [], absences: [] }) {
     const A = window.APP;
     const byEmp = new Map();
+    // فترة الملف: من أول تاريخ إلى آخر تاريخ فيه (لكل الموظفين)
+    const allDates = rows.map((r) => r.date).filter((d) => dow(d) !== 6).sort();
+    const fileFrom = allDates[0], fileTo = allDates[allDates.length - 1];
     for (const r of rows) {
       if (dow(r.date) === 6) continue; // يوم السبت لا يدخل في الدخول والخروج
       if (!byEmp.has(r.id)) byEmp.set(r.id, { id: r.id, nameAtt: r.name, deptAtt: r.dept, days: new Map() });
@@ -114,9 +123,30 @@
       const full = days.filter((d) => !d.incomplete || d.leave != null);
       const sum = (k, list = days) => list.reduce((s, d) => s + d[k], 0);
       const insideDays = days.filter((d) => d.leave != null);
+      // أيام الغياب: يوم عمل داخل فترة الملف بلا أي بصمة وليس فيه إجازة معتمدة
+      const present = new Set(days.map((d) => d.date));
+      const leaveMap = new Map();
+      for (const lv of ctx.leaves || []) {
+        if (String(lv.employee_id).trim() !== e.id) continue;
+        if (!APPROVED.includes(String(lv.status ?? "").trim().toLowerCase())) continue;
+        const s0 = String(lv.start_date || "").slice(0, 10), e0 = String(lv.end_date || lv.start_date || "").slice(0, 10);
+        if (!s0 || e0 < fileFrom || s0 > fileTo) continue;
+        for (let d = s0 < fileFrom ? fileFrom : s0; d <= (e0 > fileTo ? fileTo : e0); d = addDays(d, 1)) leaveMap.set(d, lv.leave_type || "إجازة");
+      }
+      const recs = (ctx.absences || []).filter((a) => String(a.employee_id).trim() === e.id && /غياب/.test(a.record_type || ""));
+      const offDays = [];
+      for (let d = fileFrom; d && d <= fileTo; d = addDays(d, 1)) {
+        if (!isWorkday(d) || present.has(d)) continue;
+        if (leaveMap.has(d)) { offDays.push({ date: d, kind: "leave", label: leaveMap.get(d) }); continue; }
+        const rec = recs.filter((a) => String(a.start_date).slice(0, 10) <= d && String(a.end_date || a.start_date).slice(0, 10) >= d).pop();
+        const excused = !!rec && rec.record_type === "غياب بإذن";
+        offDays.push({ date: d, kind: "absent", excused, label: rec ? rec.record_type : "غياب بدون إذن", reason: rec ? rec.reason || "" : "" });
+      }
+      const absent = offDays.filter((o) => o.kind === "absent");
       res.push({
         id: e.id, name: emp.name || e.nameAtt, nameEn: emp.nameEn || "", dept: emp.dept || e.deptAtt, job: emp.job || "", inEmployees: !!emp.id,
-        days, from: days[0].date, to: days[days.length - 1].date,
+        days, from: fileFrom, to: fileTo, offDays,
+        absenceDays: absent.length, excusedAbsence: absent.filter((o) => o.excused).length, leaveDays: offDays.length - absent.length,
         dayCount: days.length, totInside: sum("inside", insideDays), avgInside: insideDays.length ? Math.round(sum("inside", insideDays) / insideDays.length) : 0,
         totLate: sum("late"), totEarly: sum("early"), totDelay: sum("delay"),
         lateDays: days.filter((d) => d.late).length, earlyDays: days.filter((d) => d.early).length, delayDays: days.filter((d) => d.delay).length,
@@ -125,7 +155,7 @@
         rawPunches: sum("raw"), usedPunches: days.reduce((s, d) => s + d.punches.length, 0), full: full.length,
       });
     }
-    return res.sort((a, b) => b.totDelay - a.totDelay);
+    return res.sort((a, b) => b.absenceDays - a.absenceDays || b.totDelay - a.totDelay);
   }
 
   // ---------------- الصفحة ----------------
@@ -162,7 +192,10 @@
     const run = async (file) => {
       A.loading(true, "جاري قراءة ملف الحركات...");
       try {
-        view.results = compute(await readFile(file));
+        const rows = await readFile(file);
+        let leaves = [], absences = [];
+        try { [leaves, absences] = await Promise.all([A.loadKind("leaves", true), A.loadKind("absences", true)]); } catch (_) { /* بدون الإجازات */ }
+        view.results = compute(rows, { leaves, absences });
         view.lastFile = file; view.fileName = file.name;
         if (!view.results.some((r) => r.id === view.selected)) view.selected = view.results.length === 1 ? view.results[0].id : null;
         $("#mv-title").textContent = file.name; $("#mv-run").disabled = false;
@@ -213,6 +246,9 @@
         <div class="kgroup bad"><div class="kgroup-title">⏰ التأخيرات</div><div class="kgroup-row">
           ${st("تأخير الوصول", minToHM(t("totLate")), "warn")}${st("خروج مبكر", minToHM(t("totEarly")), "warn")}${st("خروج أثناء الدوام", minToHM(t("totOutsideShift")), "warn")}${st("الإجمالي", minToHM(t("totDelay")), "bad")}
         </div></div>
+        <div class="kgroup absent"><div class="kgroup-title">🚫 الغياب</div><div class="kgroup-row one">
+          ${st(`أيام الغياب <small>(${list.filter((r) => r.absenceDays).length} موظف)</small>`, t("absenceDays"), "bad")}
+        </div></div>
       </div>
       <div class="card">
         <div class="table-toolbar">
@@ -225,8 +261,8 @@
           </div>
         </div>
         <div class="table-wrap"><table class="grid view-grid mv-grid"><thead>
-          <tr class="grp"><th colspan="3"></th><th colspan="4">الحضور</th><th colspan="4" class="grp-bad">التأخيرات</th><th colspan="2"></th></tr>
-          <tr><th>الرقم</th><th>الاسم</th><th>القسم</th><th>الأيام</th><th>داخل الشركة</th><th>المتوسط اليومي</th><th>مرات الخروج</th><th class="g1">تأخير الوصول</th><th>خروج مبكر</th><th>خروج أثناء الدوام</th><th>الإجمالي</th><th>بصمات ناقصة</th><th></th></tr>
+          <tr class="grp"><th colspan="3"></th><th colspan="4">الحضور</th><th colspan="4" class="grp-bad">التأخيرات</th><th class="grp-bad">الغياب</th><th colspan="2"></th></tr>
+          <tr><th>الرقم</th><th>الاسم</th><th>القسم</th><th>الأيام</th><th>داخل الشركة</th><th>المتوسط اليومي</th><th>مرات الخروج</th><th class="g1">تأخير الوصول</th><th>خروج مبكر</th><th>خروج أثناء الدوام</th><th>الإجمالي</th><th class="g1">أيام الغياب</th><th>بصمات ناقصة</th><th></th></tr>
         </thead><tbody id="mv-body"></tbody></table></div>
       </div>`;
     if (sel) html += employeeView(sel);
@@ -243,6 +279,7 @@
             <td class="num g1" data-label="تأخير الوصول">${r.totLate ? minToHM(r.totLate) : "—"}</td><td class="num" data-label="خروج مبكر">${r.totEarly ? minToHM(r.totEarly) : "—"}</td>
             <td class="num" data-label="خروج أثناء الدوام">${r.totOutsideShift ? minToHM(r.totOutsideShift) : "—"}</td>
             <td class="num ${r.totDelay ? "txt-bad" : ""}" data-label="إجمالي التأخيرات"><b>${r.totDelay ? minToHM(r.totDelay) : "—"}</b></td>
+            <td class="num g1" data-label="أيام الغياب">${r.absenceDays ? `<span class="absent-badge">${r.absenceDays}</span>` : "—"}</td>
             <td class="num" data-label="بصمات ناقصة">${r.incompleteDays || "—"}</td>
             <td data-label=""><button class="btn btn-sm">عرض</button></td></tr>`).join("");
       };
@@ -265,6 +302,12 @@
 
   function employeeView(r) {
     const esc = window.APP.esc;
+    // صف يوم الغياب أو الإجازة (بلا بصمات)
+    const offRow = (o) => `<tr class="${o.kind === "absent" ? "absent-row" : "leave-row"}">
+      <td data-label="اليوم"><b>${DAY_AR[dow(o.date)]}</b> <span class="muted num">${fmtD(o.date).slice(0, 5)}</span></td>
+      <td colspan="9" data-label="الحالة">${o.kind === "absent"
+        ? `<span class="tag bad-tag">🚫 ${o.excused ? "غياب بإذن" : "غياب"}</span>${o.reason ? ` <span class="muted">${esc(o.reason)}</span>` : ""} <span class="muted small-note">لا توجد أي بصمة في هذا اليوم</span>`
+        : `<span class="tag ok-tag">🏖️ ${esc(o.label)}</span> <span class="muted small-note">إجازة معتمدة</span>`}</td></tr>`;
     const v = (m) => (m ? `<span class="txt-warn">${minToHM(m)}</span>` : '<span class="muted">—</span>');
     const stat = (l, val, cls = "") => `<div class="kstat ${cls}"><div class="v num">${val}</div><div class="l">${l}</div></div>`;
     const lab = (s) => `data-label="${s}"`;
@@ -299,6 +342,12 @@
               ${stat(`تأخير الوصول <small>(${days(r.lateDays)})</small>`, minToHM(r.totLate), "warn")}${stat(`خروج مبكر <small>(${days(r.earlyDays)})</small>`, minToHM(r.totEarly), "warn")}${stat("خروج أثناء الدوام", minToHM(r.totOutsideShift), "warn")}${stat("الإجمالي", minToHM(r.totDelay), "bad")}
             </div>
           </div>
+          <div class="kgroup absent">
+            <div class="kgroup-title">🚫 الغياب</div>
+            <div class="kgroup-row one">
+              ${stat(`أيام الغياب${r.excusedAbsence ? ` <small>(منها ${r.excusedAbsence} بإذن)</small>` : ""}${r.leaveDays ? ` <small>· إجازات معتمدة: ${r.leaveDays}</small>` : ""}`, r.absenceDays, "bad")}
+            </div>
+          </div>
         </div>
         ${r.incompleteDays ? `<div class="warn-line">⚠️ ${days(r.incompleteDays)} فيها بصمة ناقصة (خروج بلا عودة أو بصمة واحدة) — موضّحة في الجدول.</div>` : ""}
         <div class="card">
@@ -308,7 +357,7 @@
             <tr class="grp"><th colspan="5">الحضور</th><th colspan="4" class="grp-bad">التأخيرات</th><th class="tl-col"></th></tr>
             <tr><th>اليوم</th><th>الوصول</th><th>المغادرة</th><th>داخل الشركة</th><th>فترات الخروج (خرج ← عاد)</th>
             <th class="g1">تأخير الوصول</th><th>خروج مبكر</th><th>خروج أثناء الدوام</th><th>إجمالي التأخيرات والخروج المبكر</th><th class="tl-col">اليوم بالكامل</th></tr>
-          </thead><tbody>${r.days.map((d) => `<tr class="${d.off ? "muted-row" : ""} ${d.delay ? "has-delay" : ""}">
+          </thead><tbody>${merged(r).map((d) => d.kind ? offRow(d) : `<tr class="${d.off ? "muted-row" : ""} ${d.delay ? "has-delay" : ""}">
             <td ${lab("اليوم")}><b>${DAY_AR[dow(d.date)]}</b> <span class="muted num">${fmtD(d.date).slice(0, 5)}</span>${d.off ? ' <span class="tag">عطلة</span>' : ""}</td>
             <td class="num" ${lab("الوصول")}>${secToHM(d.arrive)}</td><td class="num" ${lab("المغادرة")}>${d.leave != null ? secToHM(d.leave) : "—"}</td>
             <td class="num" ${lab("داخل الشركة")}><b>${d.leave != null ? minToHM(d.inside) : "—"}</b></td>
@@ -330,6 +379,9 @@
   const xTime = (s) => (s == null ? "" : { t: "n", v: s / 86400, z: "hh:mm" });
   const xDate = (iso) => ({ t: "n", v: (utc(iso) - Date.UTC(1899, 11, 30)) / 864e5, z: "dd/mm/yyyy" });
   const exitsTxt = (d) => d.exits.map((x) => `${secToHM(x.from)} ← ${secToHM(x.to)} (${minToHM(x.min)})`).join(" ، ");
+  // أيام الحضور مع أيام الغياب والإجازات مرتبة بالتاريخ
+  const merged = (r) => [...r.days, ...(r.offDays || [])].sort((a, b) => a.date.localeCompare(b.date));
+  const offTxt = (o) => (o.kind === "absent" ? (o.excused ? "غياب بإذن" : "غياب — لا توجد بصمة") + (o.reason ? ` (${o.reason})` : "") : `إجازة معتمدة: ${o.label}`);
   const noteTxt = (d) => (d.leave == null ? "بصمة واحدة فقط" : d.unmatched != null ? `بصمة بدون مقابل ${secToHM(d.unmatched)}` : d.off ? "عطلة" : "");
 
   function sheetFrom(aoa, widths, opts = {}) {
@@ -349,7 +401,8 @@
       ["الفترة", `${fmtD(r.from)} — ${fmtD(r.to)}`, "", "الوظيفة", r.job || ""],
       [],
       H,
-      ...r.days.map((d) => [xDate(d.date), DAY_AR[dow(d.date)], xTime(d.arrive), xTime(d.leave), d.leave != null ? xDur(d.inside) : "",
+      ...merged(r).map((d) => d.kind ? [xDate(d.date), DAY_AR[dow(d.date)], "", "", "", "", "", "", "", "", "", offTxt(d)]
+        : [xDate(d.date), DAY_AR[dow(d.date)], xTime(d.arrive), xTime(d.leave), d.leave != null ? xDur(d.inside) : "",
         d.exits.length, exitsTxt(d), xDur(d.late), xDur(d.early), xDur(d.outsideShift), xDur(d.delay), noteTxt(d)]),
       ["الإجمالي", "", "", "", xDur(r.totInside), r.exits, "", xDur(r.totLate), xDur(r.totEarly), xDur(r.totOutsideShift), xDur(r.totDelay), ""],
       [],
@@ -358,6 +411,7 @@
       ["داخل الشركة", xDur(r.totInside), "", "الخروج المبكر", xDur(r.totEarly), `${days(r.earlyDays)}`],
       ["المتوسط اليومي", xDur(r.avgInside), "", "الخروج أثناء الدوام", xDur(r.totOutsideShift)],
       ["مرات الخروج", r.exits, "", "إجمالي التأخيرات", xDur(r.totDelay)],
+      ["أيام الغياب", r.absenceDays, "", r.excusedAbsence ? "منها بإذن" : "", r.excusedAbsence || "", "", r.leaveDays ? "إجازات معتمدة" : "", r.leaveDays || ""],
       ...(r.incompleteDays ? [["أيام فيها بصمة ناقصة", r.incompleteDays]] : []),
     ];
     return sheetFrom(aoa, [12, 11, 9, 9, 11, 10, 34, 12, 11, 14, 13, 24], { merges: [{ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } }] });
@@ -369,15 +423,16 @@
     if (list.length === 1) {
       XLSX.utils.book_append_sheet(wb, employeeSheet(list[0]), "التقرير");
     } else {
-      const H = ["الرقم الوظيفي", "الاسم", "القسم", "عدد الأيام", "داخل الشركة", "المتوسط اليومي", "مرات الخروج", "تأخير الوصول", "أيام التأخير", "الخروج المبكر", "أيام الخروج المبكر", "الخروج أثناء الدوام", "إجمالي التأخيرات", "أيام فيها بصمة ناقصة"];
+      const H = ["الرقم الوظيفي", "الاسم", "القسم", "عدد الأيام", "داخل الشركة", "المتوسط اليومي", "مرات الخروج", "تأخير الوصول", "أيام التأخير", "الخروج المبكر", "أيام الخروج المبكر", "الخروج أثناء الدوام", "إجمالي التأخيرات", "أيام الغياب", "أيام فيها بصمة ناقصة"];
       const rows = list.map((r) => [r.id, r.name || "", r.dept || "", r.dayCount, xDur(r.totInside), xDur(r.avgInside), r.exits,
-        xDur(r.totLate), r.lateDays, xDur(r.totEarly), r.earlyDays, xDur(r.totOutsideShift), xDur(r.totDelay), r.incompleteDays]);
+        xDur(r.totLate), r.lateDays, xDur(r.totEarly), r.earlyDays, xDur(r.totOutsideShift), xDur(r.totDelay), r.absenceDays, r.incompleteDays]);
       const t = (k) => list.reduce((s, r) => s + r[k], 0);
-      rows.push(["الإجمالي", "", "", t("dayCount"), xDur(t("totInside")), "", t("exits"), xDur(t("totLate")), t("lateDays"), xDur(t("totEarly")), t("earlyDays"), xDur(t("totOutsideShift")), xDur(t("totDelay")), t("incompleteDays")]);
-      XLSX.utils.book_append_sheet(wb, sheetFrom([H, ...rows], [12, 28, 16, 10, 12, 12, 11, 12, 10, 12, 12, 14, 14, 14], { filter: `A1:N${rows.length}` }), "الملخص");
+      rows.push(["الإجمالي", "", "", t("dayCount"), xDur(t("totInside")), "", t("exits"), xDur(t("totLate")), t("lateDays"), xDur(t("totEarly")), t("earlyDays"), xDur(t("totOutsideShift")), xDur(t("totDelay")), t("absenceDays"), t("incompleteDays")]);
+      XLSX.utils.book_append_sheet(wb, sheetFrom([H, ...rows], [12, 28, 16, 10, 12, 12, 11, 12, 10, 12, 12, 14, 14, 11, 14], { filter: `A1:O${rows.length}` }), "الملخص");
       const D = ["الرقم الوظيفي", "الاسم", "التاريخ", "اليوم", "الوصول", "المغادرة", "داخل الشركة", "مرات الخروج", "فترات الخروج (خرج ← عاد)", "تأخير الوصول", "خروج مبكر", "خروج أثناء الدوام", "إجمالي التأخيرات والخروج المبكر", "ملاحظة"];
       const drows = [];
-      for (const r of list) for (const d of r.days) drows.push([r.id, r.name || "", xDate(d.date), DAY_AR[dow(d.date)], xTime(d.arrive), xTime(d.leave),
+      for (const r of list) for (const d of merged(r)) drows.push(d.kind ? [r.id, r.name || "", xDate(d.date), DAY_AR[dow(d.date)], "", "", "", "", "", "", "", "", "", offTxt(d)]
+        : [r.id, r.name || "", xDate(d.date), DAY_AR[dow(d.date)], xTime(d.arrive), xTime(d.leave),
         d.leave != null ? xDur(d.inside) : "", d.exits.length, exitsTxt(d), xDur(d.late), xDur(d.early), xDur(d.outsideShift), xDur(d.delay), noteTxt(d)]);
       XLSX.utils.book_append_sheet(wb, sheetFrom([D, ...drows], [12, 28, 12, 10, 9, 9, 11, 10, 36, 12, 11, 14, 13, 24], { filter: `A1:N${drows.length + 1}` }), "التفصيل اليومي");
     }
@@ -395,7 +450,10 @@
     .mv thead tr.grp th { background: #172554; font-size: 9px; padding: 3px; } .mv thead tr.grp th.bad { background: #991b1b; }
     .mv th.g1, .mv td.g1 { border-inline-start: 2px solid #94a3b8 !important; }
     .mv tfoot td { background: #eef2ff !important; font-weight: 800; border-top: 2px solid #1e3a8a; } .mv td .warn { color: #b45309; font-size: 8.5px; }
-    .groups { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .groups { display: grid; grid-template-columns: 2fr 2fr 1fr; gap: 8px; }
+    .group.absent { border: 2px solid #dc2626; background: #fef2f2; } .group.absent b.t { color: #b91c1c; }
+    .group .row.one { grid-template-columns: 1fr; } .group.absent .s .v { color: #b91c1c; font-size: 16px; }
+    .mv tr.absent td { background: #fef2f2 !important; color: #b91c1c; } .mv tr.leave td { background: #f0fdf4 !important; color: #15803d; }
     .group { border: 1px solid #dbe3ef; border-radius: 8px; padding: 6px 8px; break-inside: avoid; }
     .group.bad { border-color: #fecaca; background: #fffafa; }
     .group b.t { display: block; font-size: 10.5px; color: #1e3a8a; margin-bottom: 4px; } .group.bad b.t { color: #991b1b; }
@@ -420,6 +478,8 @@
       <td class="c-e">${d.exits.map((x) => `<span dir="rtl"><span>${secToHM(x.from)}</span> ← <span>${secToHM(x.to)}</span></span>`).join(" ، ")}${d.leave == null ? '<span class="warn">بصمة واحدة</span>' : d.unmatched != null ? ` <span class="warn">بصمة بدون مقابل ${secToHM(d.unmatched)}</span>` : ""}</td>
       <td class="g1 am">${pv(d.late)}</td><td class="am">${pv(d.early)}</td><td class="am">${pv(d.outsideShift)}</td>
       <td class="${d.delay ? "red" : "ok"}">${d.delay ? minToHM(d.delay) : "✓"}</td></tr>`;
+    const offRow = (o) => `<tr class="${o.kind === "absent" ? "absent" : "leave"}"><td class="c-d"><b>${DAY_AR[dow(o.date)]}</b> ${fmtD(o.date).slice(0, 5)}</td>
+      <td colspan="8" class="c-e">${o.kind === "absent" ? `<b>${o.excused ? "غياب بإذن" : "غياب"}</b> — لا توجد بصمة${o.reason ? ` (${esc(o.reason)})` : ""}` : `إجازة معتمدة: ${esc(o.label)}`}</td></tr>`;
     const head = `<tr class="grp"><th colspan="5">الحضور</th><th colspan="4" class="bad">التأخيرات</th></tr>
       <tr><th class="c-d">اليوم</th><th>الوصول</th><th>المغادرة</th><th>داخل الشركة</th><th class="c-e">فترات الخروج (خرج ← عاد)</th><th class="g1">تأخير الوصول</th><th>خروج مبكر</th><th>خروج أثناء الدوام</th><th>إجمالي التأخيرات والخروج المبكر</th></tr>`;
     const foot = `<tr><td class="c-d">الإجمالي</td><td></td><td></td><td>${minToHM(r.totInside)}</td><td class="c-e">${r.exits} مرة خروج</td><td class="g1">${minToHM(r.totLate)}</td><td>${minToHM(r.totEarly)}</td><td>${minToHM(r.totOutsideShift)}</td><td class="red">${minToHM(r.totDelay)}</td></tr>`;
@@ -432,12 +492,14 @@
         <div><b>الوظيفة:</b> ${esc(r.job || "—")}</div>
       </div>
       <h2>الحركة اليومية</h2>
-      <table class="compact mv"><thead>${head}</thead><tbody>${r.days.map(row).join("")}</tbody><tfoot>${foot}</tfoot></table>
+      <table class="compact mv"><thead>${head}</thead><tbody>${merged(r).map((d) => (d.kind ? offRow(d) : row(d))).join("")}</tbody><tfoot>${foot}</tfoot></table>
       <h2>الملخص</h2>
       <div class="groups">
         <div class="group"><b class="t">التواجد</b><div class="row">${s("عدد الأيام", r.dayCount)}${s("داخل الشركة", minToHM(r.totInside))}${s("المتوسط اليومي", minToHM(r.avgInside))}${s("مرات الخروج", r.exits)}</div></div>
         <div class="group bad"><b class="t">التأخيرات</b><div class="row">${s(`تأخير الوصول (${days(r.lateDays)})`, minToHM(r.totLate))}${s(`خروج مبكر (${days(r.earlyDays)})`, minToHM(r.totEarly))}${s("خروج أثناء الدوام", minToHM(r.totOutsideShift))}${s("الإجمالي", minToHM(r.totDelay), "hl")}</div></div>
+        <div class="group absent"><b class="t">الغياب</b><div class="row one">${s(`أيام الغياب${r.excusedAbsence ? ` (منها ${r.excusedAbsence} بإذن)` : ""}`, r.absenceDays, "hl")}</div></div>
       </div>
+      ${r.leaveDays ? `<div class="sub" style="margin-top:3px">إجازات معتمدة خلال الفترة: ${days(r.leaveDays)} (لا تُحسب غيابًا).</div>` : ""}
       ${r.incompleteDays ? `<div class="warn-note">⚠️ ${days(r.incompleteDays)} فيها بصمة ناقصة (موضّحة في الجدول).</div>` : ""}
       <div class="recs"><b>توصيات المدير المباشر</b><i></i><i></i><i></i></div>
       <div class="signs"><div>توقيع الموظف<span></span></div><div>توقيع المدير المباشر<span></span></div></div>
@@ -458,18 +520,19 @@
       ${header("ملخص الدخول والخروج", `الفترة: ${fmtD(list.reduce((m, r) => (r.from < m ? r.from : m), list[0].from))} — ${fmtD(list.reduce((m, r) => (r.to > m ? r.to : m), list[0].to))} · عدد الموظفين ${list.length}`)}
       <h2>الموظفون <span class="sub">(مرتبون حسب إجمالي التأخيرات)</span></h2>
       <table class="compact mv"><thead>
-        <tr class="grp"><th colspan="3"></th><th colspan="4">الحضور</th><th colspan="4" class="bad">التأخيرات</th><th></th></tr>
-        <tr><th style="width:55px">الرقم</th><th class="nm" style="width:22%">الاسم</th><th>القسم</th><th>الأيام</th><th>داخل الشركة</th><th>المتوسط اليومي</th><th>مرات الخروج</th><th class="g1">تأخير الوصول</th><th>خروج مبكر</th><th>خروج أثناء الدوام</th><th>الإجمالي</th><th>بصمات ناقصة</th></tr>
+        <tr class="grp"><th colspan="3"></th><th colspan="4">الحضور</th><th colspan="4" class="bad">التأخيرات</th><th class="bad">الغياب</th><th></th></tr>
+        <tr><th style="width:55px">الرقم</th><th class="nm" style="width:22%">الاسم</th><th>القسم</th><th>الأيام</th><th>داخل الشركة</th><th>المتوسط اليومي</th><th>مرات الخروج</th><th class="g1">تأخير الوصول</th><th>خروج مبكر</th><th>خروج أثناء الدوام</th><th>الإجمالي</th><th class="g1">أيام الغياب</th><th>بصمات ناقصة</th></tr>
       </thead><tbody>${list.map((r) => `<tr><td>${esc(r.id)}</td><td class="nm">${esc(r.name || "—")}</td><td>${esc(r.dept || "")}</td><td>${r.dayCount}</td>
         <td>${minToHM(r.totInside)}</td><td>${minToHM(r.avgInside)}</td><td>${r.exits || "—"}</td>
         <td class="g1 am">${hm(r.totLate)}</td><td class="am">${hm(r.totEarly)}</td><td class="am">${hm(r.totOutsideShift)}</td>
-        <td class="${r.totDelay ? "red" : "ok"}">${r.totDelay ? minToHM(r.totDelay) : "✓"}</td><td>${r.incompleteDays || "—"}</td></tr>`).join("")}</tbody>
+        <td class="${r.totDelay ? "red" : "ok"}">${r.totDelay ? minToHM(r.totDelay) : "✓"}</td><td class="g1 ${r.absenceDays ? "red" : ""}">${r.absenceDays || "—"}</td><td>${r.incompleteDays || "—"}</td></tr>`).join("")}</tbody>
       <tfoot><tr><td></td><td class="nm">الإجمالي</td><td></td><td>${t("dayCount")}</td><td>${minToHM(t("totInside"))}</td><td></td><td>${t("exits")}</td>
-        <td class="g1">${minToHM(t("totLate"))}</td><td>${minToHM(t("totEarly"))}</td><td>${minToHM(t("totOutsideShift"))}</td><td class="red">${minToHM(t("totDelay"))}</td><td>${t("incompleteDays")}</td></tr></tfoot></table>
+        <td class="g1">${minToHM(t("totLate"))}</td><td>${minToHM(t("totEarly"))}</td><td>${minToHM(t("totOutsideShift"))}</td><td class="red">${minToHM(t("totDelay"))}</td><td class="g1 red">${t("absenceDays")}</td><td>${t("incompleteDays")}</td></tr></tfoot></table>
       <h2>الملخص</h2>
       <div class="groups">
         <div class="group"><b class="t">التواجد</b><div class="row">${sv("داخل الشركة", minToHM(t("totInside")))}${sv("مرات الخروج", t("exits"))}${sv("موظفون خرجوا أثناء الدوام", list.filter((r) => r.totOutsideShift).length)}${sv("بصمات ناقصة", t("incompleteDays"))}</div></div>
         <div class="group bad"><b class="t">التأخيرات</b><div class="row">${sv("تأخير الوصول", minToHM(t("totLate")))}${sv("خروج مبكر", minToHM(t("totEarly")))}${sv("خروج أثناء الدوام", minToHM(t("totOutsideShift")))}${sv("الإجمالي", minToHM(t("totDelay")), "hl")}</div></div>
+        <div class="group absent"><b class="t">الغياب</b><div class="row one">${sv(`أيام الغياب (${list.filter((r) => r.absenceDays).length} موظف)`, t("absenceDays"), "hl")}</div></div>
       </div>
       ${footer()}
     </section>`;
